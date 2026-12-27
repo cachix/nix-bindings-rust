@@ -270,6 +270,8 @@ pub struct EvalStateBuilder {
     lookup_path: Vec<CString>,
     base_directory: Option<CString>,
     env_overrides: Vec<(CString, CString)>,
+    #[cfg(nix_at_least = "2.36")]
+    eval_settings: Vec<(CString, CString)>,
     fetch_settings: Vec<(CString, CString)>,
     store: Store,
     load_config: bool,
@@ -296,6 +298,8 @@ impl EvalStateBuilder {
             lookup_path: Vec::new(),
             base_directory: None,
             env_overrides: Vec::new(),
+            #[cfg(nix_at_least = "2.36")]
+            eval_settings: Vec::new(),
             fetch_settings: Vec::new(),
             load_config: true,
         })
@@ -347,6 +351,18 @@ impl EvalStateBuilder {
             format!("EvalStateBuilder::env_override: value `{value}` contains null byte")
         })?;
         self.env_overrides.push((name_cstr, value_cstr));
+        Ok(self)
+    }
+    /// Override an evaluator setting such as `pure-eval` for this state.
+    ///
+    /// Requires Nix 2.36 or later. Overrides are applied in order after
+    /// loading nix.conf. [`build`](Self::build) reports unknown settings and
+    /// invalid values.
+    #[cfg(nix_at_least = "2.36")]
+    pub fn eval_setting(mut self, key: &str, value: &str) -> Result<Self> {
+        let key = CString::new(key).context("evaluator setting name contains a null byte")?;
+        let value = CString::new(value).context("evaluator setting value contains a null byte")?;
+        self.eval_settings.push((key, value));
         Ok(self)
     }
     /// Override a fetcher setting on the eval state's `fetchers::Settings`.
@@ -423,6 +439,16 @@ impl EvalStateBuilder {
             .collect();
 
         unsafe {
+            #[cfg(nix_at_least = "2.36")]
+            for (key, value) in &self.eval_settings {
+                check_call!(raw::eval_state_builder_set_setting(
+                    &mut context,
+                    self.eval_state_builder,
+                    key.as_ptr(),
+                    value.as_ptr()
+                ))?;
+            }
+
             check_call!(raw::eval_state_builder_set_lookup_path(
                 &mut context,
                 self.eval_state_builder,
@@ -3010,6 +3036,42 @@ mod tests {
                     assert!(err_msg.contains("expected a list, but got a"));
                 }
             }
+        })
+        .unwrap();
+    }
+
+    #[cfg(nix_at_least = "2.36")]
+    #[test]
+    fn eval_state_builder_eval_setting() {
+        gc_registering_current_thread(|| {
+            let store = Store::open(None, HashMap::new()).unwrap();
+            let builder = || EvalStateBuilder::new(store.clone()).unwrap();
+            let mut pure = builder()
+                .eval_setting("pure-eval", "true")
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut impure = builder()
+                .skip_load_config()
+                .eval_setting("pure-eval", "true")
+                .unwrap()
+                .eval_setting("pure-eval", "false")
+                .unwrap()
+                .build()
+                .unwrap();
+            for (state, expected) in [(&mut pure, false), (&mut impure, true)] {
+                let value = state
+                    .eval_from_string("builtins ? currentSystem", ".")
+                    .unwrap();
+                assert_eq!(state.require_bool(&value).unwrap(), expected);
+            }
+            assert!(builder().eval_setting("bad\0key", "true").is_err());
+            assert!(builder().eval_setting("pure-eval", "bad\0value").is_err());
+            assert!(builder()
+                .eval_setting("unknown-evaluator-setting", "true")
+                .unwrap()
+                .build()
+                .is_err());
         })
         .unwrap();
     }

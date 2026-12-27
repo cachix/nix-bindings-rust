@@ -17,3 +17,6 @@ lazy_static = "1.4"
 ctor = "0.2"
 tempfile = "3.10"
 cstr = "0.2"
+
+[build-dependencies]
+pkg-config = "0.3"
